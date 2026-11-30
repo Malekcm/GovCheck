@@ -1,3 +1,4 @@
+import { parse } from 'csv-parse/sync';
 import { fiscalPeriod, toIso } from '../lib/dates';
 import { parseMoneyRange } from '../lib/money';
 import type { FetchPage, NormalizedContact, NormalizedOpportunity, RawRecord, SourceAdapter } from './types';
@@ -5,16 +6,15 @@ import { stateCode } from './util';
 
 /**
  * DHS Acquisition Planning Forecast System (APFS) — the Department of Homeland Security's
- * official public procurement forecast. The public site is backed by an unauthenticated JSON
- * endpoint that returns every published forecast in one response (~600 records, ~1.5 MB).
+ * official public procurement forecast. The agency publishes its public forecasts in a daily CSV export.
  *
  * Why it matters for BD: unlike the GSA listing, APFS publishes contracting / small-business
  * contacts, the estimated solicitation release date, the contract vehicle, and — for
  * follow-on requirements — the INCUMBENT contractor and contract number, which links the
  * forecast exactly to the incumbent's award history.
  */
-export const APFS_API_URL = 'https://apfs-cloud.dhs.gov/api/forecast/';
-export const APFS_PUBLIC_URL = 'https://apfs-cloud.dhs.gov/forecast/';
+export const APFS_API_URL = 'https://www.dhs.gov/xlibrary/daily-contract-opportunities-report/APFS_forecast_allRecords.csv';
+export const APFS_PUBLIC_URL = 'https://apfs-era.dhs.gov';
 const DEPARTMENT = 'Department of Homeland Security';
 
 /** APFS organization prefixes → component names as SAM.gov / USAspending report them. */
@@ -58,7 +58,7 @@ function setAside(program: string | null, isSetAside: boolean | null): { code: s
 function orderingVehicle(v: string | null): string | null {
   if (!v) return null;
   if (/definitive contract|^indefinite delivery contract$|^to be determined|^unknown/i.test(v)) return null;
-  return /TO\/DO|task order|delivery order|BPA|schedule|FSS|GWAC|FSSI|strategic sourcing|call order/i.test(v) ? v : null;
+  return /OASIS|TO\/DO|task order|delivery order|BPA|schedule|FSS|GWAC|FSSI|strategic sourcing|call order/i.test(v) ? v : null;
 }
 
 function person(role: string, first: unknown, last: unknown, email: unknown, phone: unknown, organization: string | null): NormalizedContact | null {
@@ -71,7 +71,7 @@ function person(role: string, first: unknown, last: unknown, email: unknown, pho
 export function normalizeApfs(r: any): NormalizedOpportunity {
   const status = s(r.contract_status)?.toUpperCase() ?? null;
   const competitive = s(r.competitive);
-  const followOn = status === 'REC' || /follow-?on/i.test(competitive ?? '');
+  const followOn = status === 'REC' || /follow[ -]?on/i.test(competitive ?? '');
   const noLongerRequired = status === 'NLR' || /no longer required/i.test(competitive ?? '');
   const component = apfsComponent(s(r.organization));
   const naicsMatch = /^(\d{2,6})/.exec(s(r.naics) ?? '');
@@ -105,6 +105,7 @@ export function normalizeApfs(r: any): NormalizedOpportunity {
     person('small_business', r.sbs_coordinator_first_name, r.sbs_coordinator_last_name, r.sbs_coordinator_email, r.sbs_coordinator_phone, s(r.apfs_coordinator_office) ?? org),
   ].filter((c): c is NormalizedContact => !!c);
 
+  const publicUrl = r.id ? `${APFS_PUBLIC_URL}/public-view/${encodeURIComponent(String(r.id))}` : APFS_PUBLIC_URL;
   const apfsNumber = s(r.apfs_number) ?? `APFS-${r.id}`;
   const identifiers: NormalizedOpportunity['identifiers'] = [
     { type: 'forecast_id', value: `APFS-${r.id}` },
@@ -124,8 +125,8 @@ export function normalizeApfs(r: any): NormalizedOpportunity {
     identifiers,
     agency: { department: DEPARTMENT, subtier: component, office: s(r.contracting_office), fullPath: s(r.organization) },
     naics: naicsMatch ? [naicsMatch[1]] : [],
-    setAsideCode: sa.code,
-    setAside: sa.label,
+    setAsideCode: r.set_aside_extent === 'Partial' ? null : sa.code,
+    setAside: r.set_aside_extent === 'Partial' ? `Partial set-aside: ${sa.label ?? 'unspecified program'}` : sa.label,
     contractVehicle: orderingVehicle(vehicleRaw),
     pricingType: s(r.contract_type) && !/unknown|to be determined/i.test(String(r.contract_type)) ? s(r.contract_type) : null,
     competitionType: competitive,
@@ -137,8 +138,8 @@ export function normalizeApfs(r: any): NormalizedOpportunity {
     place: city || state ? { city: city && !/^multiple$/i.test(city) ? city : null, state: stateCode(state) } : null,
     contacts,
     documents: [],
-    links: [{ url: APFS_PUBLIC_URL, label: 'DHS Acquisition Planning Forecast System' }],
-    url: APFS_PUBLIC_URL,
+    links: [{ url: publicUrl, label: 'DHS Acquisition Planning Forecast System' }],
+    url: publicUrl,
     recompeteHint: followOn,
     extra: {
       apfsNumber,
@@ -160,6 +161,35 @@ export function normalizeApfs(r: any): NormalizedOpportunity {
   };
 }
 
+/** The export keeps the legacy numeric ID, so existing records retain their history. */
+async function publishedForecasts(ctx: Parameters<SourceAdapter['testConnection']>[0]) {
+  const res = await ctx.http.request<string>({
+    url: APFS_API_URL, responseType: 'text', timeoutMs: 90_000, retries: 2, maxBytes: 100 * 1024 * 1024,
+  });
+  const rows: Record<string, string>[] = parse(res.data, { columns: true, bom: true, skip_empty_lines: true });
+  if (!rows.length || rows.some(r => !r.forecast_id || !r['APFS Number'] || !r.Title)) {
+    throw new Error('DHS forecast export is empty or missing required identifiers or titles.');
+  }
+  return rows.map(r => ({
+    id: r.forecast_id, apfs_number: r['APFS Number'], requirements_title: r.Title,
+    organization: r.Component, requirement: r.Description, naics: r.NAICS,
+    contract_type: r['Contract Type'], contract_vehicle: r['Contract Vehicle'], dollar_range: r['Dollar Range'],
+    small_business_program: r['Small Business Program'],
+    small_business_set_aside: r['Small Business Set-Aside'] === 'Full' ? true : r['Small Business Set-Aside'] === 'N/A' ? false : null,
+    set_aside_extent: r['Small Business Set-Aside'],
+    competitive: r['Contract Status'], contract_number: r['Contract Number'], contractor: r.Contractor,
+    contract_status: /recompete/i.test(r['Contract Status']) ? 'REC' : r['Contract Status'],
+    place_of_performance_city: r['Place of Performance City'], place_of_performance_state: r['Place of Performance State'],
+    estimated_period_of_performance_start: r['Period of Performance Start'], estimated_period_of_performance_end: r['Period of Performance End'],
+    requirements_contact_first_name: r['Primary Contact First Name'], requirements_contact_last_name: r['Primary Contact Last Name'],
+    requirements_contact_phone: r['Primary Contact Phone'], requirements_contact_email: r['Primary Contact Email'],
+    sbs_coordinator_email: r['Small Business Coordinator Email'], requirements_office: r['Requirements Office'],
+    award_quarter: r['Award Quarter'], anticipated_award_date: r['Award Date'],
+    estimated_solicitation_release_date: r['Estimated Solicitation Release'],
+    published_date: r['Forecast Published'], previous_published_date: r['Forecast Previously Published'],
+  }));
+}
+
 export const dhsApfsAdapter: SourceAdapter = {
   meta: {
     id: 'dhs_apfs',
@@ -174,10 +204,10 @@ export const dhsApfsAdapter: SourceAdapter = {
     supportsReconcile: false,
     supportsIdentifierFetch: [],
     notes:
-      'Public, unauthenticated JSON that powers apfs-cloud.dhs.gov/forecast (no robots.txt restrictions). Each run reads the full list in one request; unchanged forecasts are skipped by hash and forecasts that disappear are marked "not seen", never deleted. ' +
+      'Daily public DHS all-records CSV. Each run reads the full list in one request; unchanged forecasts are skipped by hash and forecasts that disappear are marked "not seen", never deleted. ' +
       'Follow-on forecasts carry the incumbent contract number, which is linked exactly to SAM/USAspending award history and recompete signals.',
   },
-  parserVersion: 'apfs-1',
+  parserVersion: 'apfs-2',
 
   isConfigured() {
     return { configured: true };
@@ -185,8 +215,7 @@ export const dhsApfsAdapter: SourceAdapter = {
 
   async testConnection(ctx) {
     try {
-      const res = await ctx.http.request<any[]>({ url: APFS_API_URL, timeoutMs: 60_000, retries: 1 });
-      const n = Array.isArray(res.data) ? res.data.length : 0;
+      const n = (await publishedForecasts(ctx)).length;
       return n ? { status: 'healthy', message: `Connected. ${n.toLocaleString()} published DHS forecasts.` } : { status: 'degraded', message: 'APFS returned no forecasts — the API shape may have changed.' };
     } catch (err) {
       return { status: 'error', message: err instanceof Error ? err.message : String(err) };
@@ -194,12 +223,12 @@ export const dhsApfsAdapter: SourceAdapter = {
   },
 
   async *fetchIncremental(ctx, cursor): AsyncGenerator<FetchPage> {
-    const res = await ctx.http.request<any[]>({ url: APFS_API_URL, timeoutMs: 90_000, retries: 3, hostDelayMs: 1000, maxBytes: 100 * 1024 * 1024 });
-    if (!Array.isArray(res.data)) throw new Error('DHS APFS returned an unexpected payload (expected a JSON array).');
+    const rows = await publishedForecasts(ctx);
     const now = new Date();
-    const records: RawRecord[] = res.data
-      .filter((r) => r && r.id != null)
-      .map((r) => ({ sourceRecordId: String(r.id), kind: 'forecast' as const, raw: r, retrievedAt: now, sourceUrl: APFS_PUBLIC_URL }));
+    const records: RawRecord[] = rows.map(r => ({
+      sourceRecordId: r.id, kind: 'forecast', raw: r, retrievedAt: now,
+      sourceUrl: `${APFS_PUBLIC_URL}/public-view/${encodeURIComponent(r.id)}`,
+    }));
     const prevCount = Number(cursor.lastCount ?? 0);
     // A sudden collapse in the published count usually means an API change, not mass cancellation.
     const warning = prevCount > 50 && records.length < prevCount * 0.5 ? `APFS returned ${records.length} forecasts vs ${prevCount} last run — verify the source before trusting "not seen" markers.` : undefined;

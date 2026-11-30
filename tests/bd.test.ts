@@ -100,7 +100,11 @@ describe('DHS APFS forecast connector', () => {
     const db = await createTestDb();
     const list = apfs();
     let call = 0;
-    const http = new FixtureHttp([[/apfs-cloud\.dhs\.gov\/api\/forecast/, () => (call++ === 0 ? list : list.slice(1))]]);
+    const http = new FixtureHttp([[/APFS_forecast_allRecords\.csv/, () => {
+      const rows = (call++ === 0 ? list : list.slice(1)).map(r =>
+        [r.id, r.apfs_number, '"' + r.requirements_title.replaceAll('"', '""') + '"'].join(','));
+      return ['forecast_id,APFS Number,Title', ...rows].join('\n');
+    }]]);
     const deps = await testDeps(db, http);
     expect((await runConnector(deps, 'dhs_apfs', { triggeredBy: 'test' })).status).toBe('success');
     expect((await runConnector(deps, 'dhs_apfs', { triggeredBy: 'test' })).status).toBe('success');

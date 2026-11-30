@@ -5,8 +5,8 @@ import { decodeEntities, htmlToText } from '../lib/text';
 import type { FetchPage, NormalizedOpportunity, RawRecord, SourceAdapter } from './types';
 import { setAsideFromText, stateCode } from './util';
 
-const LIST_URL = 'https://ag-dashboard.acquisitiongateway.gov/api/v3.0/resources/forecast';
-export const FORECAST_PUBLIC_URL = 'https://acquisitiongateway.gov/forecast';
+const LIST_URL = 'https://ag-dashboard.acquisitiongateway.gov/api/v3.0/resources/forecast-search';
+export const FORECAST_PUBLIC_URL = 'https://acquisitiongateway.gov/forecast-search';
 const PAGE_SIZE = 25;
 
 function text(v: unknown): string | null {
@@ -47,7 +47,8 @@ function parsePlace(render: unknown): { city: string | null; state: string | nul
 
 async function fetchPage(ctx: Parameters<SourceAdapter['testConnection']>[0], page: number): Promise<{ rows: any[]; total: number }> {
   const res = await ctx.http.request<any>({ url: `${LIST_URL}?_format=json&page=${page}`, timeoutMs: 60_000, retries: 3, hostDelayMs: Number(ctx.settings.requestDelayMs ?? 1200) });
-  const listing = res.data?.listing ?? {};
+  const listing = res.data?.listing;
+  if (!listing || (page === 0 && !listing.data?.length)) throw new Error('GSA forecast search returned no listing on its first page.');
   return { rows: Array.isArray(listing.data) ? listing.data : [], total: Number(listing.total ?? 0) };
 }
 
